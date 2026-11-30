@@ -38,8 +38,18 @@ EXPORT_DIR = REPO_ROOT / "hardware/utils/antenna/field_exports/W7X_PCR"
 CST_APERTURE_EXPORTS = {
     "W7X": {
         "exports": {
+            25e9: (os.path.join(EXPORT_DIR, "e-field (f=25;z=52) [1].txt"),
+                        os.path.join(EXPORT_DIR, "h-field (f=25;z=52) [1].txt")),
+
             29e9: (os.path.join(EXPORT_DIR, "output_E_52.txt"),
-                   os.path.join(EXPORT_DIR, "output_H_52.txt")),
+                        os.path.join(EXPORT_DIR, "output_H_52.txt")),
+
+            33e9: (os.path.join(EXPORT_DIR, "e-field (f=33;z=52) [1].txt"),
+                        os.path.join(EXPORT_DIR, "h-field (f=33;z=52) [1].txt")),
+
+            40e9: (os.path.join(EXPORT_DIR, "e-field (f=40;z=52) [1].txt"),
+                        os.path.join(EXPORT_DIR, "h-field (f=40;z=52) [1].txt")),          
+
             # 26e9: (..._E_..., ..._H_...),   # add further frequencies here 
         },
         "freq_rel_tol": 5e-3,         # max |f_fw2d - f_CST| / f_fw2d

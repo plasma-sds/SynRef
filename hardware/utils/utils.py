@@ -72,7 +72,7 @@ def field_to_open_circuit_voltage(E_field_vm: np.ndarray, effective_aperture_m2:
     Returns:
         Open-circuit voltage V_oc = E * sqrt(A_e * R_A / (60 * pi))
     """
-    return E_field_vm * np.sqrt(4 * effective_aperture_m2 * resistance_ohm / (2 *120 * np.pi))
+    return E_field_vm * np.sqrt(4 * effective_aperture_m2 * resistance_ohm / (120 * np.pi))
 
 def complex_awgn(n_samples: int, noise_power_w: float, rng=None):
     """Generate complex additive white Gaussian noise."""
