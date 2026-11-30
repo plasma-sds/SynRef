@@ -79,51 +79,28 @@ _UNIT = {"m": 1.0, "mm": 1e-3, "cm": 1e-2, "um": 1e-6, "µm": 1e-6, "mil": 25.4e
 # =============================================================================
 def pyramidal_horn_near_field_E(x, y, z, a1, b1, rho1, rho2, freq,
                                 E1=1.0, Nx=512, Ny=512, pad=4):
-    """Idealised Balanis aperture propagated by the scalar angular spectrum.
+    """Idealised Balanis aperture field at points (x, y, z) in front of the horn.
 
-    Returns (Ex, Ey, xp, yp); the aperture field is y-polarised (Ex = 0).
-    NOTE: kept unchanged. For tilted antennas / measured apertures use
-    ideal_aperture_field(...) + propagate_to_z_plane(...).
+    Backwards-compatible signature; now a thin wrapper around
+    ideal_aperture_field(...) + propagate_to_points(...), i.e. the same
+    vector angular-spectrum engine as every other propagator in this module.
+
+    Differences to the original stand-alone implementation:
+      * propagation kernel exp(-j kz z), consistent with the exp(+jwt) aperture
+        phase (the old code used exp(+j kz z), i.e. a time-reversed beam);
+      * Ey now includes the vector completion (divergence-free plane waves).
+    Nx, Ny, pad set the aperture sampling (window = pad*a1 x pad*b1).
+    Returns (Ex, Ey, xp, yp); the aperture field is y-polarised.
     """
-    lam = C0 / freq
-    k = 2.0 * np.pi / lam
-
-    Lx, Ly = pad * a1, pad * b1
-    xp = (np.arange(Nx) - Nx / 2) * (Lx / Nx)
-    yp = (np.arange(Ny) - Ny / 2) * (Ly / Ny)
-    XP, YP = np.meshgrid(xp, yp, indexing='xy')
-
-    inside = (np.abs(XP) <= a1 / 2.0) & (np.abs(YP) <= b1 / 2.0)
-    amp = np.zeros_like(XP)
-    amp[inside] = np.cos(np.pi * XP[inside] / a1)
-
-    phase = np.exp(-1j * k * (XP ** 2 / (2.0 * rho2) + YP ** 2 / (2.0 * rho1)))
-    Ea = E1 * amp * phase
-    Ea[~inside] = 0.0
-
-    dx, dy = Lx / Nx, Ly / Ny
-    A = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(Ea))) * dx * dy
-
-    kx = 2.0 * np.pi * np.fft.fftshift(np.fft.fftfreq(Nx, d=dx))
-    ky = 2.0 * np.pi * np.fft.fftshift(np.fft.fftfreq(Ny, d=dy))
-    KX, KY = np.meshgrid(kx, ky, indexing='xy')
-
-    kz2 = k ** 2 - KX ** 2 - KY ** 2
-    kz = np.where(kz2 >= 0, np.sqrt(np.maximum(kz2, 0)),
-                  1j * np.sqrt(np.maximum(-kz2, 0)))
-    prop = np.exp(1j * kz.real * z) * np.exp(-kz.imag * z)
-
-    A_prop = A * prop
-    Ea_z = np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(A_prop))) / (dx * dy)
-
-    interp_re = RegularGridInterpolator((yp, xp), Ea_z.real,
-                                        bounds_error=False, fill_value=0.0)
-    interp_im = RegularGridInterpolator((yp, xp), Ea_z.imag,
-                                        bounds_error=False, fill_value=0.0)
-    pts = np.stack([np.asarray(y).ravel(), np.asarray(x).ravel()], axis=-1)
-    Ey = (interp_re(pts) + 1j * interp_im(pts)).reshape(np.shape(x))
-    Ex = np.zeros_like(Ey)
-    return Ex, Ey, xp, yp
+    x = np.asarray(x, float)
+    y = np.broadcast_to(np.asarray(y, float), x.shape)
+    ap = ideal_aperture_field(a1, b1, rho1, rho2, freq, E1=E1, polarization="y",
+                              taper_axis="x", dx=pad * a1 / Nx, dy=pad * b1 / Ny,
+                              extent=pad, exact_phase=False, with_H=False)
+    pts = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, float(z))])
+    E, _, _ = propagate_to_points(ap, pts, AntennaPose(), wave="total")
+    E = np.nan_to_num(E)
+    return E[0].reshape(x.shape), E[1].reshape(x.shape), ap.x, ap.y
 
 
 # =============================================================================
@@ -191,74 +168,132 @@ def _parse_header(line: str):
     return [(n.strip(), u.strip()) for n, u in re.findall(r"([^\s\[\]]+)\s*\[([^\]]*)\]", line)]
 
 
-def load_field_txt(path: str, quantity: Optional[str] = None) -> FieldPlane:
-    """Load a 2-D CST ASCII field export (x y z  FxRe FxIm FyRe FyIm FzRe FzIm).
+def _read_numeric(path: str, skip: int) -> np.ndarray:
+    """Fast whitespace-separated numeric reader (pandas C engine if available).
+    CST volume exports reach > 1 GB; np.loadtxt is ~10x slower."""
+    try:
+        import pandas as pd
+        return pd.read_csv(path, sep=r"\s+", header=None, skiprows=skip,
+                           dtype=np.float64, engine="c").to_numpy()
+    except ImportError:
+        return np.loadtxt(path, skiprows=skip)
+
+
+def _read_cst_columns(path: str, quantity: Optional[str] = None):
+    """Parse a CST ASCII field export (x y z  FxRe FxIm FyRe FyIm FzRe FzIm).
 
     Supported column layouts (detected from the header):
       * Re/Im : xRe xIm yRe yIm zRe zIm   (CST default, e.g. 'ExRe [V/m]')
       * no header: 9 numeric columns in the above order, coordinates in mm.
-    The grid ordering in the file is irrelevant; points are sorted onto a
-    regular (y, x) grid. Coordinates are converted to metres.
+    Returns xyz (N, 3) [m], comp (3, N) complex, quantity, field unit.
     """
     with open(path, "r", errors="replace") as fh:
         first = fh.readline()
+        second = fh.readline()
     cols = _parse_header(first)
     skip = 0
     if cols:
-        skip = 1
-        with open(path, "r", errors="replace") as fh:
-            fh.readline()
-            second = fh.readline()
-        if set(second.strip()) <= set("-= "):
-            skip = 2
-    data = np.loadtxt(path, skiprows=skip)
+        skip = 2 if set(second.strip()) <= set("-= ") else 1
+    data = _read_numeric(path, skip)
     if data.ndim != 2 or data.shape[1] < 9:
         raise ValueError(f"{path}: expected >= 9 numeric columns, got {data.shape}")
-
     if cols:
         names = [c[0] for c in cols]
         coord_unit = _UNIT.get(cols[0][1], None)
         if coord_unit is None:
             raise ValueError(f"Unknown coordinate unit '{cols[0][1]}' in {path}")
-        fname = names[3]
-        q = quantity or fname[0].upper()
+        q = quantity or names[3][0].upper()
         field_unit = cols[3][1]
-        # map component columns by name, robust against column order
-        idx = {}
+        idx = {}                      # map component columns by name (robust to order)
         for i, n in enumerate(names):
             m = re.match(r"^[A-Za-z]([xyz])(Re|Im)$", n)
             if m:
                 idx[(m.group(1), m.group(2))] = i
         if len(idx) != 6:
             raise ValueError(f"{path}: could not identify Re/Im columns in header {names}")
-        comp = [data[:, idx[(c, "Re")]] + 1j * data[:, idx[(c, "Im")]] for c in "xyz"]
+        comp = np.stack([data[:, idx[(c, "Re")]] + 1j * data[:, idx[(c, "Im")]] for c in "xyz"])
     else:
         coord_unit, q, field_unit = 1e-3, (quantity or "E"), ""
-        comp = [data[:, 3] + 1j * data[:, 4], data[:, 5] + 1j * data[:, 6],
-                data[:, 7] + 1j * data[:, 8]]
+        comp = np.stack([data[:, 3] + 1j * data[:, 4], data[:, 5] + 1j * data[:, 6],
+                         data[:, 7] + 1j * data[:, 8]])
+    return data[:, :3] * coord_unit, comp, q, field_unit
 
-    xs, ys, zs = data[:, 0] * coord_unit, data[:, 1] * coord_unit, data[:, 2] * coord_unit
-    if np.ptp(zs) > 1e-9:
-        raise ValueError(f"{path}: points are not on a single z plane (ptp z = {np.ptp(zs)} m)")
 
-    # snap to regular grid (tolerant against print rounding)
-    def _axis(v):
-        u = np.unique(np.round(v, 9))
-        return u
-    xu, yu = _axis(xs), _axis(ys)
-    Nx, Ny = len(xu), len(yu)
-    if Nx * Ny != len(xs):
-        raise ValueError(f"{path}: {len(xs)} points do not form a full {Nx}x{Ny} grid")
-    if Nx > 2 and np.ptp(np.diff(xu)) > 1e-3 * abs(xu[1] - xu[0]):
-        warnings.warn(f"{path}: x grid is not uniform; FFT methods assume uniform spacing")
-    if Ny > 2 and np.ptp(np.diff(yu)) > 1e-3 * abs(yu[1] - yu[0]):
-        warnings.warn(f"{path}: y grid is not uniform; FFT methods assume uniform spacing")
-    ix = np.searchsorted(xu, np.round(xs, 9))
-    iy = np.searchsorted(yu, np.round(ys, 9))
-    F = np.zeros((3, Ny, Nx), dtype=complex)
-    for c in range(3):
-        F[c, iy, ix] = comp[c]
-    return FieldPlane(x=xu, y=yu, z=float(zs.mean()), F=F, quantity=q, unit=field_unit)
+def _grid_axis(v, name, path):
+    """Unique grid coordinates (tolerant against print rounding) + uniformity check."""
+    u = np.unique(np.round(v, 9))
+    if len(u) > 2 and np.ptp(np.diff(u)) > 1e-3 * abs(u[1] - u[0]):
+        warnings.warn(f"{path}: {name} grid is not uniform; FFT methods assume uniform spacing")
+    return u
+
+
+def load_field_txt(path: str, quantity: Optional[str] = None) -> FieldPlane:
+    """Load a 2-D CST ASCII field export on a single z plane (see _read_cst_columns).
+    The grid ordering in the file is irrelevant; points are sorted onto a
+    regular (y, x) grid. Coordinates are converted to metres."""
+    xyz, comp, q, unit = _read_cst_columns(path, quantity)
+    if np.ptp(xyz[:, 2]) > 1e-9:
+        raise ValueError(f"{path}: points are not on a single z plane "
+                         f"(ptp z = {np.ptp(xyz[:, 2])} m) -> use load_field_volume")
+    xu, yu = _grid_axis(xyz[:, 0], "x", path), _grid_axis(xyz[:, 1], "y", path)
+    if len(xu) * len(yu) != len(xyz):
+        raise ValueError(f"{path}: {len(xyz)} points do not form a full {len(xu)}x{len(yu)} grid")
+    ix = np.searchsorted(xu, np.round(xyz[:, 0], 9))
+    iy = np.searchsorted(yu, np.round(xyz[:, 1], 9))
+    F = np.zeros((3, len(yu), len(xu)), dtype=complex)
+    F[:, iy, ix] = comp
+    return FieldPlane(x=xu, y=yu, z=float(xyz[:, 2].mean()), F=F, quantity=q, unit=unit)
+
+
+@dataclass
+class FieldVolume:
+    """Vector field on a uniform (z, y, x) grid, e.g. a CST volume export."""
+    x: np.ndarray            # (Nx,) [m]
+    y: np.ndarray            # (Ny,) [m]
+    z: np.ndarray            # (Nz,) [m]
+    F: np.ndarray            # (3, Nz, Ny, Nx) complex
+    quantity: str
+    unit: str = ""
+
+    def plane(self, i: int) -> FieldPlane:
+        return FieldPlane(x=self.x, y=self.y, z=float(self.z[i]), F=self.F[:, i],
+                          quantity=self.quantity, unit=self.unit)
+
+
+def load_field_volume(path: str, quantity: Optional[str] = None, cache: bool = True,
+                      dtype=np.complex64) -> FieldVolume:
+    """Load a 3-D CST ASCII field export (several z planes) as a FieldVolume.
+
+    cache : store/reuse a binary copy '<path>.npz' (parsing a 1 GB text file
+            takes minutes, loading the npz seconds). The cache is rebuilt if the
+            text file is newer.
+    dtype : complex64 halves the memory (CST exports carry ~6 digits anyway).
+    """
+    import os
+    cpath = str(path) + ".npz"
+    if cache and os.path.exists(cpath) and os.path.getmtime(cpath) >= os.path.getmtime(path):
+        d = np.load(cpath, allow_pickle=False)
+        return FieldVolume(x=d["x"], y=d["y"], z=d["z"], F=d["F"],
+                           quantity=str(d["quantity"]), unit=str(d["unit"]))
+    xyz, comp, q, unit = _read_cst_columns(path, quantity)
+    xu, yu, zu = (_grid_axis(xyz[:, i], n, path) for i, n in enumerate("xyz"))
+    if len(xu) * len(yu) * len(zu) != len(xyz):
+        raise ValueError(f"{path}: {len(xyz)} points do not form a full "
+                         f"{len(xu)}x{len(yu)}x{len(zu)} grid")
+    ix = np.searchsorted(xu, np.round(xyz[:, 0], 9))
+    iy = np.searchsorted(yu, np.round(xyz[:, 1], 9))
+    iz = np.searchsorted(zu, np.round(xyz[:, 2], 9))
+    del xyz
+    F = np.zeros((3, len(zu), len(yu), len(xu)), dtype=dtype)
+    F[:, iz, iy, ix] = comp
+    del comp
+    vol = FieldVolume(x=xu, y=yu, z=zu, F=F, quantity=q, unit=unit)
+    if cache:
+        try:
+            np.savez(cpath, x=xu, y=yu, z=zu, F=F, quantity=q, unit=unit)
+        except OSError as e:
+            warnings.warn(f"could not write cache {cpath}: {e}")
+    return vol
 
 
 def load_aperture(e_file: str, freq: float, h_file: Optional[str] = None,
@@ -292,7 +327,7 @@ def load_aperture(e_file: str, freq: float, h_file: Optional[str] = None,
 
 def ideal_aperture_field(a1, b1, rho1, rho2, freq, E1=1.0, polarization="y",
                          taper_axis="x", dx=None, dy=None, extent=3.0,
-                         with_H=True) -> ApertureField:
+                         with_H=True, exact_phase=False) -> ApertureField:
     """Balanis pyramidal-horn aperture as an ApertureField (so it can be tilted).
 
     a1 : aperture width along `taper_axis` (cosine taper, H-plane)
@@ -300,7 +335,12 @@ def ideal_aperture_field(a1, b1, rho1, rho2, freq, E1=1.0, polarization="y",
     rho2 / rho1 : phase radii along the a1 / b1 directions.
     polarization : 'x' or 'y'  (CST horn exports above are x-polarised with
                    the taper along y -> polarization='x', taper_axis='y').
+    exact_phase  : False -> quadratic phase k s^2 / (2 rho)  (Balanis 13-46)
+                   True  -> spherical phase k (sqrt(rho^2 + s^2) - rho)
+                            (same as Antenna.E_field_on_aperture)
     H is the local plane-wave approximation H = z x E / eta0 (with_H=True).
+    The grid origin (0, 0) is always a sample (index n//2), as required by
+    the FFT helpers.
     """
     lam = C0 / freq
     k = 2 * np.pi / lam
@@ -308,12 +348,17 @@ def ideal_aperture_field(a1, b1, rho1, rho2, freq, E1=1.0, polarization="y",
     dy = dy or lam / 8
     Lx = extent * (a1 if taper_axis == "x" else b1)
     Ly = extent * (b1 if taper_axis == "x" else a1)
-    x = (np.arange(int(np.ceil(Lx / dx))) - np.ceil(Lx / dx) / 2) * dx
-    y = (np.arange(int(np.ceil(Ly / dy))) - np.ceil(Ly / dy) / 2) * dy
+    nx, ny = int(np.ceil(Lx / dx)), int(np.ceil(Ly / dy))
+    x = (np.arange(nx) - nx // 2) * dx
+    y = (np.arange(ny) - ny // 2) * dy
     X, Y = np.meshgrid(x, y)
     T, U = (X, Y) if taper_axis == "x" else (Y, X)          # T: taper coordinate
     inside = (np.abs(T) <= a1 / 2) & (np.abs(U) <= b1 / 2)
-    Ea = E1 * np.cos(np.pi * T / a1) * np.exp(-1j * k * (T ** 2 / (2 * rho2) + U ** 2 / (2 * rho1)))
+    if exact_phase:
+        phase = k * ((np.sqrt(rho2 ** 2 + T ** 2) - rho2) + (np.sqrt(rho1 ** 2 + U ** 2) - rho1))
+    else:
+        phase = k * (T ** 2 / (2 * rho2) + U ** 2 / (2 * rho1))
+    Ea = E1 * np.cos(np.pi * T / a1) * np.exp(-1j * phase)
     Ea[~inside] = 0
     E = np.zeros((3,) + X.shape, complex)
     E[0 if polarization == "x" else 1] = Ea
@@ -372,12 +417,33 @@ class AntennaPose:
         p = c if pivot is None else np.asarray(pivot, float)
         return cls(R=R, t=R @ (c - p) + p)
 
+    @classmethod
+    def from_axes(cls, center, boresight, x_axis):
+        """Pose from the boresight (z') and the x' axis (e.g. the polarisation
+        direction of an x'-polarised horn, or the in-plane axis of a detection
+        plane). x_axis is orthogonalised against the boresight; y' = z' x x'."""
+        b = np.asarray(boresight, float); b = b / np.linalg.norm(b)
+        u = np.asarray(x_axis, float); u = u - (u @ b) * b
+        if np.linalg.norm(u) < 1e-12:
+            raise ValueError("x_axis must not be parallel to the boresight")
+        u = u / np.linalg.norm(u)
+        return cls(R=np.column_stack([u, np.cross(b, u), b]), t=np.asarray(center, float))
+
     @property
     def boresight(self):
         return self.R[:, 2]
 
     def to_antenna(self, pts_g):
         return (np.asarray(pts_g) - self.t) @ self.R          # == R^T (r - t)
+
+    def to_global(self, pts_a):
+        return np.asarray(pts_a) @ self.R.T + self.t          # == R r_a + t
+
+    def grid_points(self, ap: "ApertureField") -> np.ndarray:
+        """Global positions (Ny*Nx, 3) of the samples of `ap` (z' = 0 plane),
+        in the row-major order of ap.E[c].ravel()."""
+        X, Y = np.meshgrid(ap.x, ap.y)
+        return self.to_global(np.column_stack([X.ravel(), Y.ravel(), np.zeros(X.size)]))
 
     def boresight_hit_z(self, z_plane):
         """Global point where the boresight axis crosses the plane z = z_plane."""
@@ -460,9 +526,7 @@ def _build_spectra(ap, pad, h_source, wave):
         Sx, Sy = _forward_E(ap.k, KX, KY, KZ, Sx, Sy, S["H"][0], S["H"][1])
     Ex, Ey, Ez = _complete_vector(KX, KY, KZ, Sx, Sy)
     if h_source == "loaded":
-        Hx, Hy = S["H"][0], S["H"][1]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            Hz = np.where(np.abs(KZ) > 0, (KX * Hx + KY * Hy) / KZ, 0)
+        Hx, Hy, Hz = _complete_vector(KX, KY, KZ, S["H"][0], S["H"][1])
     else:
         Hx, Hy, Hz = _H_from_E(ap.k, KX, KY, KZ, Ex, Ey, Ez)
     return KX, KY, KZ, (Ex, Ey, Ez, Hx, Hy, Hz), x0, y0, wave
@@ -501,6 +565,24 @@ def _mode_filter(ap, KX, KY, KZ, z_max, span_x, span_y, Lx, Ly, s_max, s_roll):
     return W
 
 
+def _transfer(KZ, d, evanescent="drop", tikhonov_alpha=1e-6):
+    """Plane-wave transfer function over distance d along +z' (exp(+jwt)).
+
+    d >= 0: exp(-j kz d)  (evanescent kz = -j|kz| -> exp(-|kz| d), stable)
+    d <  0: inverse of the d>0 operator; regularised for evanescent modes.
+    """
+    if d >= 0:
+        return np.exp(-1j * KZ * d)
+    prop = np.imag(KZ) == 0
+    P = np.where(prop, np.exp(-1j * np.real(KZ) * d), 0.0).astype(complex)
+    if evanescent == "tikhonov":
+        G = np.exp(-np.abs(np.imag(KZ)) * abs(d))
+        P = np.where(prop, P, G / (G ** 2 + tikhonov_alpha))
+    elif evanescent != "drop":
+        raise ValueError("evanescent must be 'drop' or 'tikhonov'")
+    return P
+
+
 def _pad_for(span_x, span_y, Lsx, Lsy, z_max, s_max, pad_min=2, pad_max=16):
     """Smallest padding whose band limit still passes all modes up to s_max."""
     s = 0.999 if s_max is None else s_max
@@ -516,8 +598,18 @@ def propagate_parallel(ap: ApertureField, d: float, pad: Optional[int] = None,
                        h_source: str = "E", wave: str = "auto",
                        s_max: Optional[float] = 0.95, s_roll: float = 0.1,
                        x_out: Optional[np.ndarray] = None,
-                       y_out: Optional[np.ndarray] = None):
+                       y_out: Optional[np.ndarray] = None,
+                       evanescent: str = "drop", tikhonov_alpha: float = 1e-6,
+                       band_limit: bool = True):
     """FFT angular-spectrum propagation over distance d along the antenna axis.
+
+    d > 0 : forward propagation of the +z' travelling field (transmit).
+    d < 0 : back-propagation (inverse problem: reconstruct the field on a plane
+            BEHIND the given one, e.g. the aperture field from a near-field
+            plane). Propagating modes get exp(+j kz |d|); evanescent modes would
+            grow as exp(+|kz||d|), so they are handled by `evanescent`:
+              "drop"     -> removed (recovers the propagating part exactly)
+              "tikhonov" -> G/(G^2 + alpha), G = exp(-|kz||d|)
 
     Target plane is parallel to the aperture (untilted case), sampled on the
     aperture grid (ap.x, ap.y). Fastest method; use it whenever possible.
@@ -531,6 +623,10 @@ def propagate_parallel(ap: ApertureField, d: float, pad: Optional[int] = None,
                "loaded" -> tangential H propagated independently from ap.H
                            (cross check of E/H consistency)
     s_max, s_roll : angular cut-off, see _mode_filter
+    band_limit    : True -> remove modes that would wrap around the padded FFT
+                    window (needed for small padding). pad=1 with
+                    band_limit=False = plain periodic FFT propagation, fine if
+                    the exported window is much wider than the beam.
     x_out, y_out  : optional 1-D output grids in the antenna frame [m]. They
                     may extend BEYOND the exported aperture window (the beam
                     spreads); the padding is enlarged accordingly and the
@@ -538,6 +634,27 @@ def propagate_parallel(ap: ApertureField, d: float, pad: Optional[int] = None,
     Returns E, H  each (3, Ny, Nx) complex on the aperture grid, or
             (3, len(y_out), len(x_out)) if x_out / y_out are given.
     """
+    _, E, H = next(iter_propagate_parallel(ap, [d], pad, h_source, wave, s_max, s_roll,
+                                           x_out, y_out, evanescent, tikhonov_alpha,
+                                           band_limit))
+    return E, H
+
+
+def iter_propagate_parallel(ap: ApertureField, distances: Sequence[float],
+                            pad: Optional[int] = None, h_source: str = "E",
+                            wave: str = "auto", s_max: Optional[float] = 0.95,
+                            s_roll: float = 0.1, x_out: Optional[np.ndarray] = None,
+                            y_out: Optional[np.ndarray] = None, evanescent: str = "drop",
+                            tikhonov_alpha: float = 1e-6, band_limit: bool = True,
+                            components: str = "EH"):
+    """propagate_parallel for many distances; the spectra are computed ONCE.
+
+    Yields (d, E, H) for every d in `distances` (same arguments as
+    propagate_parallel). Automatic padding uses max|d|. components="E" skips
+    the H inverse FFTs (H is then None). Use it for volume comparisons.
+    """
+    distances = np.atleast_1d(np.asarray(distances, float))
+    d_abs = float(np.abs(distances).max())
     Ny, Nx = ap.E.shape[1:]
     Lsx, Lsy = Nx * abs(ap.dx), Ny * abs(ap.dy)
     windowed = x_out is not None or y_out is not None
@@ -549,36 +666,41 @@ def propagate_parallel(ap: ApertureField, d: float, pad: Optional[int] = None,
     else:
         span_x, span_y = Lsx, Lsy
     if pad is None:
-        pad = _pad_for(span_x, span_y, Lsx, Lsy, d, s_max)
+        pad = _pad_for(span_x, span_y, Lsx, Lsy, d_abs, s_max)
     KX, KY, KZ, spec, x0, y0, _ = _build_spectra(ap, pad, h_source, wave)
-    W = _mode_filter(ap, KX, KY, KZ, d, span_x, span_y, pad * Lsx, pad * Lsy, s_max, s_roll)
-    P = np.exp(-1j * KZ * d) * W
-    if not windowed:
-        out = np.stack([np.fft.ifft2(A * P)[:Ny, :Nx] for A in spec])
-        return out[:3], out[3:]
-    # padded window is periodic: roll so that it is centred on the source window
+    ncomp = 6 if components.upper() == "EH" else 3
+    spec = spec[:ncomp]
     My, Mx = KX.shape
-    sx, sy = (Mx - Nx) // 2, (My - Ny) // 2
-    xg = x0 + (np.arange(Mx) - sx) * ap.dx
-    yg = y0 + (np.arange(My) - sy) * ap.dy
-    if (x_out.min() < xg.min() or x_out.max() > xg.max() or
-            y_out.min() < yg.min() or y_out.max() > yg.max()):
-        raise ValueError("output window exceeds padded FFT window; increase pad")
-    Xq, Yq = np.meshgrid(x_out, y_out)
-    q = np.column_stack([Yq.ravel(), Xq.ravel()])
-    # crop to the bounding box of the requested points (+4 cells) before interpolating
-    i0 = max(np.searchsorted(xg, x_out.min()) - 4, 0); i1 = min(np.searchsorted(xg, x_out.max()) + 4, Mx)
-    j0 = max(np.searchsorted(yg, y_out.min()) - 4, 0); j1 = min(np.searchsorted(yg, y_out.max()) + 4, My)
-    xc, yc = xg[i0:i1], yg[j0:j1]
-    out = []
-    for A in spec:
-        F = np.roll(np.fft.ifft2(A * P), (sy, sx), axis=(0, 1))[j0:j1, i0:i1]
-        meth = "cubic" if min(F.shape) >= 4 else "linear"
-        fr = RegularGridInterpolator((yc, xc), F.real, method=meth)
-        fi = RegularGridInterpolator((yc, xc), F.imag, method=meth)
-        out.append((fr(q) + 1j * fi(q)).reshape(Xq.shape))
-    out = np.stack(out)
-    return out[:3], out[3:]
+    if windowed:
+        # padded window is periodic: roll so that it is centred on the source window
+        sx, sy = (Mx - Nx) // 2, (My - Ny) // 2
+        xg = x0 + (np.arange(Mx) - sx) * ap.dx
+        yg = y0 + (np.arange(My) - sy) * ap.dy
+        if (x_out.min() < xg.min() or x_out.max() > xg.max() or
+                y_out.min() < yg.min() or y_out.max() > yg.max()):
+            raise ValueError("output window exceeds padded FFT window; increase pad")
+        Xq, Yq = np.meshgrid(x_out, y_out)
+        q = np.column_stack([Yq.ravel(), Xq.ravel()])
+        # crop to the bounding box of the requested points (+4 cells) before interpolating
+        i0 = max(np.searchsorted(xg, x_out.min()) - 4, 0); i1 = min(np.searchsorted(xg, x_out.max()) + 4, Mx)
+        j0 = max(np.searchsorted(yg, y_out.min()) - 4, 0); j1 = min(np.searchsorted(yg, y_out.max()) + 4, My)
+        xc, yc = xg[i0:i1], yg[j0:j1]
+    for d in distances:
+        z_bl = abs(d) if band_limit else 0.0
+        W = _mode_filter(ap, KX, KY, KZ, z_bl, span_x, span_y, pad * Lsx, pad * Lsy, s_max, s_roll)
+        P = _transfer(KZ, d, evanescent, tikhonov_alpha) * W
+        if not windowed:
+            out = np.stack([np.fft.ifft2(A * P)[:Ny, :Nx] for A in spec])
+        else:
+            out = []
+            for A in spec:
+                F = np.roll(np.fft.ifft2(A * P), (sy, sx), axis=(0, 1))[j0:j1, i0:i1]
+                meth = "cubic" if min(F.shape) >= 4 else "linear"
+                fr = RegularGridInterpolator((yc, xc), F.real, method=meth)
+                fi = RegularGridInterpolator((yc, xc), F.imag, method=meth)
+                out.append((fr(q) + 1j * fi(q)).reshape(Xq.shape))
+            out = np.stack(out)
+        yield float(d), out[:3], (out[3:] if ncomp == 6 else None)
 
 
 def _spectrum_points(ap, pts_a, pad=None, h_source="E", wave="auto",
