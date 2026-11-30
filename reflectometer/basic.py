@@ -21,7 +21,7 @@ import scipy.constants as constant
 import matplotlib.pyplot as plt
 from scipy.interpolate import RectBivariateSpline, RegularGridInterpolator
 from hardware.utils.antenna.pyramidal_farfield_to_fw2d import pyramidal_farfield_to_fw2d
-from hardware.utils.antenna.field_propagation.horn_near_field import load_aperture_cached, select_cst_export, aperture_to_fw2d_line
+from hardware.utils.field_propagation.horn_near_field import load_aperture_cached, select_cst_export, aperture_to_fw2d_line
 from hardware.components.antenna import Antenna, ANTENNA_PRESETS, CST_APERTURE_EXPORTS
 from hardware.environment import Environment
 from hardware.utils.utils import wavelength

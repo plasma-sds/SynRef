@@ -12,7 +12,7 @@ import ctypes
 from datetime import datetime
 import sys
 import os
-sys.path.append(os.path.dirname(__file__))
+from reflectometer import file_management as fm
 import file_management as fm
 
 
