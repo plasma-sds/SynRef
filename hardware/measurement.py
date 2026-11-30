@@ -39,20 +39,6 @@ class ReflectometrySystem:
             signal = ideal_signal
             total_noise = environment.generate_noise(n_samples, receiver_RBW_hz=self.blocks["receiver"].RBW_hz, rng=self.rng)
 
-        amp, phase = pyramidal_farfield_to_fw2d(
-            ny=100, 
-            dy=0.5 * (3e8 / rfl_freq_hz), 
-            dx=0.5 * (3e8 / rfl_freq_hz),
-            x_horn=self.blocks["antenna"].ant_pos[0],
-            y_horn=self.blocks["antenna"].ant_pos[1],
-            angle=np.radians(0.0),
-            a1=self.blocks["antenna"].a1,
-            b1=self.blocks["antenna"].b1,
-            rho1=self.blocks["antenna"].rho1,
-            rho2=self.blocks["antenna"].rho2,
-            freq=self.blocks["receiver"].rfl_freq_hz
-            E1=self.blocks["antenna"].E1
-        )
               
         # 3. Cascade each block with individual noise contribution
         input_gain_product = 1.0
